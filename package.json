@@ -1,0 +1,235 @@
+
+{
+  "name": "bifrost-webdav",
+  "displayName": "Bifröst WebDAV",
+  "description": "Browse and edit WebDAV servers in VS Code.",
+  "version": "1.0.0",
+  "publisher": "silencesys",
+  "license": "MIT",
+  "icon": "resources/icon.png",
+  "engines": {
+    "vscode": "^1.84.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "bifrost",
+    "webdav",
+    "dav",
+    "remote-files",
+    "filesystem"
+  ],
+  "main": "./dist/node.js",
+  "browser": "./dist/web.js",
+  "activationEvents": [
+    "onFileSystem:bifrost-webdav",
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "bifrostWebdav",
+          "title": "Bifröst WebDAV",
+          "icon": "resources/bifrost.svg"
+        }
+      ]
+    },
+    "views": {
+      "bifrostWebdav": [
+        {
+          "id": "bifrostWebdav.servers",
+          "name": "Servers",
+          "contextualTitle": "Bifröst WebDAV Servers",
+          "icon": "resources/bifrost.svg"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "bifrostWebdav.servers",
+        "contents": "No Bifröst WebDAV servers configured.\n[Add Server](command:bifrostWebdav.addServer)"
+      }
+    ],
+    "commands": [
+      {
+        "command": "bifrostWebdav.addServer",
+        "title": "Add Server",
+        "category": "Bifröst WebDAV",
+        "icon": "$(add)"
+      },
+      {
+        "command": "bifrostWebdav.connect",
+        "title": "Connect",
+        "category": "Bifröst WebDAV",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "bifrostWebdav.openServer",
+        "title": "Open Server in New Window",
+        "category": "Bifröst WebDAV",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "bifrostWebdav.disconnect",
+        "title": "Disconnect",
+        "category": "Bifröst WebDAV",
+        "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "bifrostWebdav.removeServer",
+        "title": "Remove Server",
+        "category": "Bifröst WebDAV",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "bifrostWebdav.refresh",
+        "title": "Refresh",
+        "category": "Bifröst WebDAV",
+        "icon": "$(refresh)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "bifrostWebdav.refresh",
+        "key": "ctrl+alt+r",
+        "mac": "cmd+alt+r",
+        "when": "explorerViewletVisible && resourceScheme == 'bifrost-webdav'"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "bifrostWebdav.refresh",
+          "when": "resourceScheme == 'bifrost-webdav'",
+          "group": "navigation@10"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "bifrostWebdav.addServer",
+          "when": "view == bifrostWebdav.servers",
+          "group": "navigation@1"
+        },
+        {
+          "command": "bifrostWebdav.refresh",
+          "when": "view == bifrostWebdav.servers",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "bifrostWebdav.connect",
+          "when": "view == bifrostWebdav.servers && viewItem == bifrostWebdav.server.disconnected",
+          "group": "inline@1"
+        },
+        {
+          "command": "bifrostWebdav.openServer",
+          "when": "view == bifrostWebdav.servers",
+          "group": "inline@2"
+        },
+        {
+          "command": "bifrostWebdav.refresh",
+          "when": "view == bifrostWebdav.servers && viewItem == bifrostWebdav.server.connected",
+          "group": "inline@3"
+        },
+        {
+          "command": "bifrostWebdav.disconnect",
+          "when": "view == bifrostWebdav.servers && viewItem == bifrostWebdav.server.connected",
+          "group": "inline@4"
+        },
+        {
+          "command": "bifrostWebdav.removeServer",
+          "when": "view == bifrostWebdav.servers",
+          "group": "secondary@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "bifrostWebdav.disconnect",
+          "when": "bifrostWebdav.hasConnectedServers"
+        },
+        {
+          "command": "bifrostWebdav.refresh",
+          "when": "workbenchState != empty"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Bifröst WebDAV",
+      "properties": {
+        "bifrostWebdav.servers": {
+          "type": "array",
+          "default": [],
+          "markdownDescription": "List of Bifröst WebDAV endpoints. Passwords are stored separately in the OS keychain via VS Code's SecretStorage and are never written to this setting.",
+          "items": {
+            "type": "object",
+            "required": [
+              "label",
+              "baseUrl",
+              "rootPath",
+              "username"
+            ],
+            "properties": {
+              "label": {
+                "type": "string",
+                "description": "Human-readable name shown in the Explorer."
+              },
+              "baseUrl": {
+                "type": "string",
+                "format": "uri",
+                "description": "WebDAV endpoint URL, e.g. https://webdav.example.org/remote.php/dav/files/alice."
+              },
+              "rootPath": {
+                "type": "string",
+                "default": "/",
+                "description": "Remote WebDAV path to open in VS Code, e.g. / or /db."
+              },
+              "username": {
+                "type": "string",
+                "description": "WebDAV username. Leave empty for anonymous access."
+              }
+            }
+          }
+        },
+        "bifrostWebdav.cache.statTtlMs": {
+          "type": "number",
+          "default": 60000,
+          "minimum": 0,
+          "markdownDescription": "How long Bifröst WebDAV keeps file and folder metadata from `stat` calls in memory. Set to `0` to disable this cache."
+        },
+        "bifrostWebdav.cache.directoryTtlMs": {
+          "type": "number",
+          "default": 60000,
+          "minimum": 0,
+          "markdownDescription": "How long Bifröst WebDAV keeps directory listings from `PROPFIND` calls in memory. Set to `0` to disable this cache."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "vscode:prepublish": "node esbuild.js",
+    "package": "node esbuild.js && vsce package --no-dependencies",
+    "package:dry-run": "node esbuild.js && vsce ls --no-dependencies",
+    "publish": "node esbuild.js && vsce publish --no-dependencies",
+    "lint": "eslint src --ext ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "webdav": "^5.10.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.84.0",
+    "@vscode/vsce": "^2.24.0",
+    "esbuild": "^0.20.0",
+    "typescript": "^5.3.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/your-org/bifrost-webdav.git"
+  }
+}

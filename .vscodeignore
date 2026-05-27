@@ -1,0 +1,8 @@
+.vscode/**
+src/**
+esbuild.js
+pnpm-workspace.yaml
+*.vsix
+node_modules/**
+.pnpm-store/**
+.DS_Store
