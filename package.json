@@ -230,6 +230,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/your-org/bifrost-webdav.git"
+    "url": "https://github.com/silencesys/vsc--bifrost-webdav"
   }
 }
