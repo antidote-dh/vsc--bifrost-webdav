@@ -6,3 +6,10 @@ pnpm-workspace.yaml
 node_modules/**
 .pnpm-store/**
 .DS_Store
+**/.claude/**
+.cache/**
+test/**
+tsconfig.json
+.gitignore
+pnpm-lock.yaml
+dist/**/*.map

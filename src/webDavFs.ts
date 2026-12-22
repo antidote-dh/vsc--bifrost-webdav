@@ -1,10 +1,6 @@
 import * as vscode from 'vscode';
-import {
-  createClient,
-  WebDAVClient,
-  WebDAVClientOptions,
-  FileStat as DavStat,
-} from 'webdav';
+import { DavClient, DavEntry, DavError } from './davClient';
+import { baseUrlProblem, normalizeBaseUrl } from './serverUrl';
 
 type DirectoryEntries = [string, vscode.FileType][];
 
@@ -13,50 +9,18 @@ interface CacheEntry<T> {
   value: T;
 }
 
-function normalizeWebDavBaseUrl(baseUrl: string): string {
-  try {
-    const url = new URL(baseUrl);
-    url.pathname = url.pathname.replace(/\/+$/, '') || '/';
-    url.search = '';
-    url.hash = '';
-    return url.toString();
-  } catch {
-    return baseUrl.trim();
-  }
-}
-
-function createKeepAliveAgentOptions(): Pick<
-  WebDAVClientOptions,
-  'httpAgent' | 'httpsAgent'
-> {
-  if (
-    typeof process === 'undefined' ||
-    !process.versions?.node ||
-    typeof module === 'undefined' ||
-    typeof module.require !== 'function'
-  ) {
-    return {};
-  }
-
-  try {
-    const http = module.require('node:http') as typeof import('node:http');
-    const https = module.require('node:https') as typeof import('node:https');
-    return {
-      httpAgent: new http.Agent({ keepAlive: true, maxSockets: 16 }),
-      httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 16 }),
-    };
-  } catch {
-    return {};
-  }
-}
+const MAX_CACHE_ENTRIES = 50_000;
+const DEFAULT_TTL_MS = 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+const PROBE_TIMEOUT_MS = 20_000;
 
 /**
  * URI shape:  bifrost-webdav://<encoded-label>/<remote-path>/foo/bar.xml
  *   - scheme : registered once in extension.ts
  *   - path   : absolute WebDAV path to read or write
  */
-export class WebDavFs implements vscode.FileSystemProvider {
-  private readonly client: WebDAVClient;
+export class WebDavFs implements vscode.FileSystemProvider, vscode.Disposable {
+  private readonly client: DavClient;
 
   private readonly _emitter = new vscode.EventEmitter<vscode.FileChangeEvent[]>();
   readonly onDidChangeFile = this._emitter.event;
@@ -66,16 +30,41 @@ export class WebDavFs implements vscode.FileSystemProvider {
   private readonly pendingStats = new Map<string, Promise<vscode.FileStat>>();
   private readonly pendingDirectories = new Map<string, Promise<DirectoryEntries>>();
   private readonly pendingReads = new Map<string, Promise<Uint8Array>>();
-  private static readonly DEFAULT_STAT_TTL = 60_000;
-  private static readonly DEFAULT_DIRECTORY_TTL = 60_000;
+
+  /**
+   * Files whose content VS Code has seen. Before saving, VS Code compares their
+   * `stat` with the version it opened, so for them it must never be cached.
+   */
+  private readonly openedFiles = new Set<string>();
+
+  /**
+   * Changes on every invalidation. A response requested before that may be
+   * outdated by the time it arrives and must not enter the cache.
+   */
+  private cacheEpoch = 0;
 
   constructor(baseUrl: string, username: string, password: string) {
-    const remoteUrl = normalizeWebDavBaseUrl(baseUrl);
-    const options: WebDAVClientOptions = {
-      ...createKeepAliveAgentOptions(),
-      ...(username || password ? { username, password } : {}),
-    };
-    this.client = createClient(remoteUrl, options);
+    const problem = baseUrlProblem(baseUrl);
+    if (problem) throw new Error(problem);
+
+    this.client = new DavClient({
+      baseUrl: normalizeBaseUrl(baseUrl),
+      username,
+      password,
+      timeoutMs: requestTimeoutMs,
+    });
+  }
+
+  dispose(): void {
+    this._emitter.dispose();
+  }
+
+  /** Checks the connection. Unlike `stat` it rejects with the original error. */
+  async probe(uri: vscode.Uri): Promise<void> {
+    await this.client.stat(
+      this.toDavPath(uri),
+      Math.min(PROBE_TIMEOUT_MS, requestTimeoutMs()),
+    );
   }
 
   watch(): vscode.Disposable {
@@ -85,40 +74,24 @@ export class WebDavFs implements vscode.FileSystemProvider {
   async stat(uri: vscode.Uri): Promise<vscode.FileStat> {
     const path = this.toDavPath(uri);
 
-    const cached = this.statCache.get(path);
-    if (cached && this.isFresh(cached.at, this.statTtl())) {
+    const cached = this.openedFiles.has(path)
+      ? undefined
+      : this.statCache.get(path);
+    if (cached && this.isFresh(cached.at, cacheTtlMs('statTtlMs'))) {
       return cached.value;
     }
 
-    const pending = this.pendingStats.get(path);
-    if (pending) return pending;
-
-    const request = this.fetchStat(path, uri);
-    this.pendingStats.set(path, request);
-
-    try {
-      return await request;
-    } finally {
-      this.pendingStats.delete(path);
-    }
+    return this.shared(this.pendingStats, path, () => this.fetchStat(path, uri));
   }
 
   private async fetchStat(
     path: string,
     uri: vscode.Uri,
   ): Promise<vscode.FileStat> {
+    const epoch = this.cacheEpoch;
     try {
-      const s = (await this.client.stat(path)) as DavStat;
-      const stat: vscode.FileStat = {
-        type:
-          s.type === 'directory'
-            ? vscode.FileType.Directory
-            : vscode.FileType.File,
-        ctime: 0,
-        mtime: s.lastmod ? Date.parse(s.lastmod) : 0,
-        size: s.size ?? 0,
-      };
-      this.statCache.set(path, { at: Date.now(), value: stat });
+      const stat = this.toStat(await this.client.stat(path));
+      if (epoch === this.cacheEpoch) this.remember(this.statCache, path, stat);
       return stat;
     } catch (e) {
       throw this.toFsError(e, uri);
@@ -129,69 +102,38 @@ export class WebDavFs implements vscode.FileSystemProvider {
     const path = this.toDavPath(uri);
 
     const cached = this.directoryCache.get(path);
-    if (cached && this.isFresh(cached.at, this.directoryTtl())) {
+    if (cached && this.isFresh(cached.at, cacheTtlMs('directoryTtlMs'))) {
       return this.copyDirectoryEntries(cached.value);
     }
 
-    const pending = this.pendingDirectories.get(path);
-    if (pending) return this.copyDirectoryEntries(await pending);
-
-    const request = this.fetchDirectory(path, uri);
-    this.pendingDirectories.set(path, request);
-
-    try {
-      return this.copyDirectoryEntries(await request);
-    } finally {
-      this.pendingDirectories.delete(path);
-    }
+    return this.copyDirectoryEntries(
+      await this.shared(this.pendingDirectories, path, () =>
+        this.fetchDirectory(path, uri),
+      ),
+    );
   }
 
   private async fetchDirectory(
     path: string,
     uri: vscode.Uri,
   ): Promise<DirectoryEntries> {
+    const epoch = this.cacheEpoch;
     try {
-      const items = (await this.client.getDirectoryContents(path, {
-        deep: false,
-      })) as DavStat[];
-
-      const now = Date.now();
-      for (const i of items) {
-        const childPath = this.joinPath(path, i.basename);
-        this.statCache.set(childPath, {
-          at: now,
-          value: {
-            type:
-              i.type === 'directory'
-                ? vscode.FileType.Directory
-                : vscode.FileType.File,
-            ctime: 0,
-            mtime: i.lastmod ? Date.parse(i.lastmod) : 0,
-            size: i.size ?? 0,
-          },
-        });
-      }
-
+      const items = await this.client.list(path);
       const entries = items.map(
-        (i) =>
-          [
-            i.basename,
-            i.type === 'directory'
-              ? vscode.FileType.Directory
-              : vscode.FileType.File,
-          ] as [string, vscode.FileType],
+        (item) => [item.name, this.fileType(item)] as [string, vscode.FileType],
       );
 
-      this.directoryCache.set(path, { at: now, value: entries });
-      this.statCache.set(path, {
-        at: now,
-        value: {
-          type: vscode.FileType.Directory,
-          ctime: 0,
-          mtime: 0,
-          size: 0,
-        },
-      });
+      if (epoch === this.cacheEpoch) {
+        for (const item of items) {
+          this.remember(
+            this.statCache,
+            this.joinPath(path, item.name),
+            this.toStat(item),
+          );
+        }
+        this.remember(this.directoryCache, path, entries);
+      }
 
       return entries;
     } catch (e) {
@@ -201,35 +143,15 @@ export class WebDavFs implements vscode.FileSystemProvider {
 
   async readFile(uri: vscode.Uri): Promise<Uint8Array> {
     const path = this.toDavPath(uri);
-
-    const pending = this.pendingReads.get(path);
-    if (pending) return pending;
-
-    const request = this.fetchFile(path, uri);
-    this.pendingReads.set(path, request);
-
-    try {
-      return await request;
-    } finally {
-      this.pendingReads.delete(path);
-    }
-  }
-
-  private async fetchFile(
-    path: string,
-    uri: vscode.Uri,
-  ): Promise<Uint8Array> {
-    try {
-      const buf = (await this.client.getFileContents(path, {
-        format: 'binary',
-      })) as ArrayBuffer | Buffer;
-
-      // Node returns Buffer (which is a Uint8Array), browser returns ArrayBuffer
-      if (buf instanceof Uint8Array) return new Uint8Array(buf);
-      return new Uint8Array(buf as ArrayBuffer);
-    } catch (e) {
-      throw this.toFsError(e, uri);
-    }
+    return this.shared(this.pendingReads, path, async () => {
+      try {
+        const content = await this.client.read(path);
+        this.openedFiles.add(path);
+        return content;
+      } catch (e) {
+        throw this.toFsError(e, uri);
+      }
+    });
   }
 
   async writeFile(
@@ -238,14 +160,7 @@ export class WebDavFs implements vscode.FileSystemProvider {
     options: { create: boolean; overwrite: boolean },
   ): Promise<void> {
     const path = this.toDavPath(uri);
-
-    let exists = false;
-    try {
-      await this.client.stat(path);
-      exists = true;
-    } catch {
-      /* 404 → does not exist */
-    }
+    const exists = await this.exists(path, uri);
 
     if (!exists && !options.create) {
       throw vscode.FileSystemError.FileNotFound(uri);
@@ -254,37 +169,35 @@ export class WebDavFs implements vscode.FileSystemProvider {
       throw vscode.FileSystemError.FileExists(uri);
     }
 
-    try {
-      await this.client.putFileContents(
-        path,
-        content as unknown as ArrayBuffer,
-        { overwrite: options.overwrite },
-      );
-      this.invalidatePath(path);
-      this.invalidateParentDirectory(path);
-      this._emitter.fire([
-        {
-          type: exists
-            ? vscode.FileChangeType.Changed
-            : vscode.FileChangeType.Created,
-          uri,
-        },
-      ]);
-    } catch (e) {
-      throw this.toFsError(e, uri);
-    }
+    await this.change([path], uri, async () => {
+      // `overwrite` only matters for files that are being created.
+      await this.client.write(path, content, {
+        overwrite: exists || options.overwrite,
+      });
+    });
+    this.openedFiles.add(path);
+    this._emitter.fire([
+      {
+        type: exists
+          ? vscode.FileChangeType.Changed
+          : vscode.FileChangeType.Created,
+        uri,
+      },
+    ]);
   }
 
   async createDirectory(uri: vscode.Uri): Promise<void> {
     const path = this.toDavPath(uri);
-    try {
-      await this.client.createDirectory(path);
-      this.invalidatePath(path);
-      this.invalidateParentDirectory(path);
-      this._emitter.fire([{ type: vscode.FileChangeType.Created, uri }]);
-    } catch (e) {
-      throw this.toFsError(e, uri);
-    }
+    await this.change([path], uri, async () => {
+      try {
+        await this.client.createDirectory(path);
+      } catch (e) {
+        // MKCOL answers 405 when something already exists at that path.
+        if (this.status(e) === 405) throw vscode.FileSystemError.FileExists(uri);
+        throw e;
+      }
+    });
+    this._emitter.fire([{ type: vscode.FileChangeType.Created, uri }]);
   }
 
   async delete(
@@ -292,14 +205,8 @@ export class WebDavFs implements vscode.FileSystemProvider {
     _options: { recursive: boolean },
   ): Promise<void> {
     const path = this.toDavPath(uri);
-    try {
-      await this.client.deleteFile(path);
-      this.invalidatePath(path);
-      this.invalidateParentDirectory(path);
-      this._emitter.fire([{ type: vscode.FileChangeType.Deleted, uri }]);
-    } catch (e) {
-      throw this.toFsError(e, uri);
-    }
+    await this.change([path], uri, () => this.client.delete(path));
+    this._emitter.fire([{ type: vscode.FileChangeType.Deleted, uri }]);
   }
 
   async rename(
@@ -309,22 +216,18 @@ export class WebDavFs implements vscode.FileSystemProvider {
   ): Promise<void> {
     const from = this.toDavPath(oldUri);
     const to = this.toDavPath(newUri);
-    try {
-      await this.client.moveFile(from, to);
-      this.invalidatePath(from);
-      this.invalidatePath(to);
-      this.invalidateParentDirectory(from);
-      this.invalidateParentDirectory(to);
-      this._emitter.fire([
-        { type: vscode.FileChangeType.Deleted, uri: oldUri },
-        { type: vscode.FileChangeType.Created, uri: newUri },
-      ]);
-    } catch (e) {
-      if (this.status(e) === 412 && !options.overwrite) {
-        throw vscode.FileSystemError.FileExists(newUri);
+    await this.change([from, to], oldUri, async () => {
+      try {
+        await this.client.move(from, to, options);
+      } catch (e) {
+        throw this.destinationError(e, newUri, options);
       }
-      throw this.toFsError(e, oldUri);
-    }
+    });
+    this.moveOpenedFiles(from, to);
+    this._emitter.fire([
+      { type: vscode.FileChangeType.Deleted, uri: oldUri },
+      { type: vscode.FileChangeType.Created, uri: newUri },
+    ]);
   }
 
   async copy(
@@ -334,19 +237,65 @@ export class WebDavFs implements vscode.FileSystemProvider {
   ): Promise<void> {
     const from = this.toDavPath(source);
     const to = this.toDavPath(destination);
-    try {
-      await this.client.copyFile(from, to);
-      this.invalidatePath(to);
-      this.invalidateParentDirectory(to);
-      this._emitter.fire([
-        { type: vscode.FileChangeType.Created, uri: destination },
-      ]);
-    } catch (e) {
-      if (this.status(e) === 412 && !options.overwrite) {
-        throw vscode.FileSystemError.FileExists(destination);
+    await this.change([to], source, async () => {
+      try {
+        await this.client.copy(from, to, options);
+      } catch (e) {
+        throw this.destinationError(e, destination, options);
       }
-      throw this.toFsError(e, source);
+    });
+    this._emitter.fire([
+      { type: vscode.FileChangeType.Created, uri: destination },
+    ]);
+  }
+
+  private moveOpenedFiles(from: string, to: string): void {
+    for (const path of [...this.openedFiles]) {
+      if (path !== from && !path.startsWith(`${from}/`)) continue;
+      this.openedFiles.delete(path);
+      this.openedFiles.add(to + path.slice(from.length));
     }
+  }
+
+  private async exists(path: string, uri: vscode.Uri): Promise<boolean> {
+    try {
+      await this.client.stat(path);
+      return true;
+    } catch (e) {
+      if (this.status(e) === 404) return false;
+      throw this.toFsError(e, uri);
+    }
+  }
+
+  /**
+   * Runs a modifying request. The cache is dropped even when it fails, because
+   * the server may have applied all or part of it.
+   */
+  private async change(
+    paths: string[],
+    uri: vscode.Uri,
+    request: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await request();
+    } catch (e) {
+      throw this.toFsError(e, uri);
+    } finally {
+      for (const path of paths) {
+        this.invalidatePath(path);
+        this.invalidateParentDirectory(path);
+      }
+    }
+  }
+
+  private destinationError(
+    e: unknown,
+    destination: vscode.Uri,
+    options: { overwrite: boolean },
+  ): unknown {
+    return this.status(e) === 412 && !options.overwrite
+      ? vscode.FileSystemError.FileExists(destination)
+      : e;
   }
 
   // Public refresh hook — called by the "Bifröst WebDAV: Refresh" command.
@@ -377,19 +326,53 @@ export class WebDavFs implements vscode.FileSystemProvider {
     return ttl > 0 && Date.now() - at < ttl;
   }
 
-  private statTtl(): number {
-    return vscode.workspace
-      .getConfiguration('bifrostWebdav.cache')
-      .get<number>('statTtlMs', WebDavFs.DEFAULT_STAT_TTL);
+  /** Lets concurrent callers share one request. */
+  private async shared<T>(
+    pending: Map<string, Promise<T>>,
+    path: string,
+    start: () => Promise<T>,
+  ): Promise<T> {
+    const existing = pending.get(path);
+    if (existing) return existing;
+
+    const request = start();
+    pending.set(path, request);
+    try {
+      return await request;
+    } finally {
+      // An invalidation may have made room for a newer request.
+      if (pending.get(path) === request) pending.delete(path);
+    }
   }
 
-  private directoryTtl(): number {
-    return vscode.workspace
-      .getConfiguration('bifrostWebdav.cache')
-      .get<number>('directoryTtlMs', WebDavFs.DEFAULT_DIRECTORY_TTL);
+  private remember<T>(
+    cache: Map<string, CacheEntry<T>>,
+    path: string,
+    value: T,
+  ): void {
+    cache.delete(path);
+    if (cache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(path, { at: Date.now(), value });
+  }
+
+  private fileType(entry: DavEntry): vscode.FileType {
+    return entry.isDirectory ? vscode.FileType.Directory : vscode.FileType.File;
+  }
+
+  private toStat(entry: DavEntry): vscode.FileStat {
+    return {
+      type: this.fileType(entry),
+      ctime: 0,
+      mtime: entry.mtime,
+      size: entry.size,
+    };
   }
 
   private invalidatePath(path: string): void {
+    this.cacheEpoch += 1;
     const prefix = path.endsWith('/') ? path : path + '/';
     for (const k of this.statCache.keys()) {
       if (k === path || k.startsWith(prefix)) this.statCache.delete(k);
@@ -409,7 +392,10 @@ export class WebDavFs implements vscode.FileSystemProvider {
   }
 
   private invalidateParentDirectory(path: string): void {
-    this.directoryCache.delete(this.parentPath(path));
+    const parent = this.parentPath(path);
+    this.directoryCache.delete(parent);
+    this.pendingDirectories.delete(parent);
+    this.statCache.delete(parent);
   }
 
   private parentPath(path: string): string {
@@ -421,32 +407,61 @@ export class WebDavFs implements vscode.FileSystemProvider {
   }
 
   private status(e: unknown): number | undefined {
-    if (e && typeof e === 'object') {
-      const anyE = e as any;
-      return anyE.status ?? anyE.response?.status;
-    }
-    return undefined;
+    return e instanceof DavError && e.kind === 'http' ? e.status : undefined;
   }
 
   private toFsError(e: unknown, uri: vscode.Uri): Error {
-    const s = this.status(e);
-    switch (s) {
+    if (e instanceof vscode.FileSystemError) return e;
+    if (!(e instanceof DavError)) {
+      return e instanceof Error ? e : new Error(String(e));
+    }
+
+    switch (e.kind) {
+      case 'network':
+      case 'timeout':
+        return vscode.FileSystemError.Unavailable(e.message);
+      case 'http':
+        break;
+      default:
+        return new vscode.FileSystemError(e.message);
+    }
+
+    switch (e.status) {
       case 401:
+        return vscode.FileSystemError.NoPermissions(
+          `The server rejected the username or password for ${uri.path}.`,
+        );
       case 403:
         return vscode.FileSystemError.NoPermissions(uri);
       case 404:
         return vscode.FileSystemError.FileNotFound(uri);
-      case 405: // Method Not Allowed — usually MKCOL on existing collection
-      case 409: // Conflict — parent missing
-        return vscode.FileSystemError.FileExists(uri);
+      case 409:
+        return new vscode.FileSystemError(
+          `The server refused the change to ${uri.path} because of a conflict (409). The parent folder may be missing, or the server does not accept the content.`,
+        );
+      case 423:
+        return vscode.FileSystemError.NoPermissions(
+          `${uri.path} is locked on the server.`,
+        );
       case 507:
-        return vscode.FileSystemError.Unavailable(uri);
-      default: {
-        const msg =
-          (e as any)?.message ??
-          (typeof e === 'string' ? e : 'WebDAV request failed');
-        return new Error(`WebDAV error${s ? ` (${s})` : ''}: ${msg}`);
-      }
+        return vscode.FileSystemError.Unavailable(
+          'The server does not have enough storage left.',
+        );
+      default:
+        return new vscode.FileSystemError(`${e.message} (${uri.path})`);
     }
   }
+}
+
+function requestTimeoutMs(): number {
+  const value = vscode.workspace
+    .getConfiguration('bifrostWebdav')
+    .get<number>('requestTimeoutMs', DEFAULT_REQUEST_TIMEOUT_MS);
+  return value >= 1000 ? value : DEFAULT_REQUEST_TIMEOUT_MS;
+}
+
+function cacheTtlMs(key: 'statTtlMs' | 'directoryTtlMs'): number {
+  return vscode.workspace
+    .getConfiguration('bifrostWebdav.cache')
+    .get<number>(key, DEFAULT_TTL_MS);
 }

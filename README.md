@@ -13,7 +13,8 @@ It is generic WebDAV. eXist-db works well through its WebDAV endpoint, but the e
 ## Features
 
 - Save multiple WebDAV server connections.
-- Store passwords securely with VS Code SecretStorage.
+- Store passwords securely with VS Code SecretStorage, tied to the server address and username they were entered for.
+- Detect when a file changed on the server since you opened it.
 - Support anonymous and passwordless connections.
 - Connect a remote WebDAV path as a workspace folder.
 - Open a WebDAV server in a separate VS Code window.
@@ -48,6 +49,14 @@ For local eXist-db, use:
 
 For anonymous access, leave the username empty. For a username with no password, leave the password prompt empty and press Enter.
 
+## Security
+
+- Servers can only be configured in your user settings. Server entries in a workspace's settings are ignored, so a project you open cannot redirect your saved passwords.
+- If you change the address or username of a server, you are asked for the password again.
+- Use `https://` where possible. Before a password is sent over `http://` to another machine, you are asked to confirm. Your answer is saved as `allowInsecureHttp` for that server. Connections to `localhost` need no confirmation.
+- Redirects to another address are not followed. If you trust the address in the error message, use it as the base URL.
+- Only Basic authentication is supported.
+
 ## Commands
 
 - **Bifröst WebDAV: Add Server** - create a saved WebDAV connection.
@@ -72,6 +81,10 @@ Cache duration can be adjusted with:
 - `bifrostWebdav.cache.statTtlMs`
 - `bifrostWebdav.cache.directoryTtlMs`
 
+Files you have opened are always checked on the server, whatever the cache duration, so that VS Code can warn you before overwriting someone else's change.
+
+If a slow server needs more time to respond, raise `bifrostWebdav.requestTimeoutMs` (60 seconds by default).
+
 ## Development
 
 Install dependencies, then press `F5` in VS Code and choose **Run Extension**. VS Code runs `pnpm run build`, opens a new Extension Development Host window, and loads this extension from the workspace.
@@ -79,6 +92,13 @@ Install dependencies, then press `F5` in VS Code and choose **Run Extension**. V
 For iterative development, choose **Run Extension (watch)**. That starts `pnpm run watch` before launching the Extension Development Host so rebuilds happen when source files change.
 
 After source changes rebuild, reload the Extension Development Host with **Developer: Reload Window**, or stop and restart the debug session. Rebuilds alone do not replace the already-loaded extension code.
+
+Check the types and run the tests:
+
+```sh
+pnpm run typecheck
+pnpm run test
+```
 
 ## Packaging
 
@@ -94,7 +114,7 @@ pnpm run package
 Install the generated `.vsix` locally with **Extensions: Install from VSIX...** in VS Code, or from the command line:
 
 ```sh
-code --install-extension bifrost-webdav-1.0.0.vsix
+code --install-extension bifrost-webdav-1.1.0.vsix
 ```
 
 Preview the files that will be included in the package:
@@ -103,10 +123,10 @@ Preview the files that will be included in the package:
 pnpm run package:dry-run
 ```
 
-Before publishing to the Visual Studio Marketplace, replace the placeholder `publisher` and `repository` values in `package.json`, update the copyright holder in `LICENSE`, create or select a Marketplace publisher, then publish with a Personal Access Token that can manage Marketplace extensions:
+To publish a new version, update `version` in `package.json` and add it to `CHANGELOG.md`. Then sign in with a Personal Access Token that can manage Marketplace extensions for the `silencesys` publisher:
 
 ```sh
-pnpm exec vsce login <publisher-id>
+pnpm exec vsce login silencesys
 pnpm run publish
 ```
 

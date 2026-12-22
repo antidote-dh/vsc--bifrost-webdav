@@ -1,14 +1,21 @@
 import * as vscode from 'vscode';
+import { DavError } from './davClient';
+import { baseUrlProblem } from './serverUrl';
 import { WebDavFs } from './webDavFs';
 import { RoutingFs } from './routingFs';
 import { serverFromArg, ServersView } from './serversView';
 import {
   ServerCfg,
   findServer,
+  listServers,
   addServer,
   removeServer,
-  ensurePassword,
+  confirmInsecureHttp,
+  getPassword,
+  needsInsecureHttpConsent,
   promptForNewServer,
+  promptForPassword,
+  setPassword,
   pickServer,
   schemeFor,
   labelFromUri,
@@ -27,6 +34,8 @@ interface ConnectOptions {
   addWorkspaceFolder?: boolean;
   notify?: boolean;
   reveal?: boolean;
+  /** Whether the user may be asked for a password or for confirmation. */
+  interactive?: boolean;
 }
 
 interface PendingConnectNotice {
@@ -45,7 +54,19 @@ function errorMessage(error: unknown): string {
   return 'Unknown error';
 }
 
+function isUnauthorized(error: unknown): boolean {
+  return error instanceof DavError && error.status === 401;
+}
+
 function connectionHint(error: unknown): string {
+  if (isUnauthorized(error)) {
+    return 'Check the username and password.';
+  }
+  if (error instanceof DavError && error.status === 404) {
+    return 'Check that the WebDAV base URL and remote path point to an existing collection or directory.';
+  }
+  if (error instanceof DavError && error.kind === 'redirect') return '';
+
   if (error instanceof vscode.FileSystemError) {
     switch (error.code) {
       case 'FileNotFound':
@@ -311,96 +332,140 @@ async function setConnectionContext(): Promise<void> {
   );
 }
 
+/**
+ * Connects to a server without touching the workspace. Returns undefined when
+ * the user cancels.
+ */
+async function openConnection(
+  ctx: vscode.ExtensionContext,
+  cfg: ServerCfg,
+  interactive: boolean,
+): Promise<WebDavFs | undefined> {
+  const problem = baseUrlProblem(cfg.baseUrl);
+  if (problem) throw new Error(`Invalid base URL for "${cfg.label}": ${problem}.`);
+
+  if (needsInsecureHttpConsent(cfg)) {
+    if (!interactive) {
+      throw new Error(
+        `"${cfg.label}" uses http://, which sends the password without encryption. Connect to confirm.`,
+      );
+    }
+    if (!(await confirmInsecureHttp(cfg))) return undefined;
+  }
+
+  const root = rootUriFor(cfg);
+  let password = cfg.username ? await getPassword(ctx.secrets, cfg) : '';
+  let entered = false;
+  let rejected = false;
+
+  for (;;) {
+    if (password === undefined) {
+      if (!interactive) {
+        throw new Error(`The password for "${cfg.label}" is needed.`);
+      }
+      password = await promptForPassword(cfg, rejected);
+      if (password === undefined) return undefined;
+      entered = true;
+    }
+
+    const fs = new WebDavFs(cfg.baseUrl, cfg.username, password);
+    try {
+      await fs.probe(root);
+    } catch (error) {
+      fs.dispose();
+      if (interactive && cfg.username && isUnauthorized(error)) {
+        password = undefined;
+        rejected = true;
+        continue;
+      }
+      throw new Error(
+        `Could not connect to "${cfg.label}" at ${cfg.baseUrl} ${root.path}. ${errorMessage(error)} ${connectionHint(error)}`.trim(),
+      );
+    }
+
+    // Only keep passwords that the server accepted.
+    if (entered) await setPassword(ctx.secrets, cfg, password);
+    return fs;
+  }
+}
+
+/** Returns the existing connection unless its password no longer works. */
+async function usableConnection(
+  label: string,
+  root: vscode.Uri,
+): Promise<WebDavFs | undefined> {
+  const fs = mounted.get(label)?.fs;
+  if (!fs) return undefined;
+
+  try {
+    await fs.probe(root);
+  } catch (error) {
+    if (isUnauthorized(error)) return undefined;
+    throw error;
+  }
+  return fs;
+}
+
+/** Returns false when the user cancels. */
 async function connect(
   ctx: vscode.ExtensionContext,
   cfg: ServerCfg,
   options: ConnectOptions = {},
-) {
+): Promise<boolean> {
   const addWorkspaceFolder = options.addWorkspaceFolder ?? true;
   const notify = options.notify ?? true;
   const reveal = options.reveal ?? true;
-
-  const pass = await ensurePassword(ctx.secrets, cfg);
-  if (pass === undefined) return;
+  const interactive = options.interactive ?? true;
 
   const root = rootUriFor(cfg);
-  if (mounted.has(cfg.label)) {
-    const existing = mounted.get(cfg.label);
-    const alreadyInWorkspace = hasWorkspaceFolder(root);
-    const message = alreadyInWorkspace
+  const previousAttempt = routingFs.waitForMount(cfg.label);
+  const attempt = (async () => {
+    await previousAttempt;
+    const existing = await usableConnection(cfg.label, root);
+    if (existing) return { fs: existing, isNew: false };
+
+    const opened = await openConnection(ctx, cfg, interactive);
+    if (!opened) return undefined;
+    routingFs.set(cfg.label, opened);
+    mounted.set(cfg.label, { fs: opened, root });
+    return { fs: opened, isNew: true };
+  })();
+  // Before anything is awaited, so that no file request can slip in between.
+  routingFs.trackMount(cfg.label, attempt);
+
+  const connection = await attempt;
+  if (!connection) return false;
+  const { fs, isNew } = connection;
+
+  const alreadyInWorkspace = hasWorkspaceFolder(root);
+  const message =
+    !isNew && alreadyInWorkspace
       ? `Already connected to "${cfg.label}".`
       : connectedMessage(cfg, root, alreadyInWorkspace);
 
-    if (notify && addWorkspaceFolder && !alreadyInWorkspace) {
-      await savePendingConnectNotice(ctx, {
-        label: cfg.label,
-        message,
-        root: root.toString(),
-      });
-    }
-
-    try {
-      if (addWorkspaceFolder) await addRootToWorkspace(cfg, root);
-    } catch (error) {
-      await clearPendingConnectNotice(ctx);
-      throw error;
-    }
-    if (existing) await warmRoot(existing.fs, root);
-
-    if (reveal) {
-      await revealRoot(root);
-      scheduleRevealRoot(root);
-    }
-
-    if (notify) {
-      await finishConnectNotification(ctx, message, root);
-    }
-    return;
-  }
-
-  const fs = new WebDavFs(cfg.baseUrl, cfg.username, pass);
   try {
-    await fs.stat(root);
-  } catch (error) {
-    throw new Error(
-      `Could not connect to "${cfg.label}" at ${cfg.baseUrl} ${root.path}. ${errorMessage(error)}. ${connectionHint(error)}`,
-    );
-  }
-
-  routingFs.set(cfg.label, fs);
-
-  const alreadyInWorkspace = hasWorkspaceFolder(root);
-  const message = connectedMessage(cfg, root, alreadyInWorkspace);
-  if (notify && addWorkspaceFolder && !alreadyInWorkspace) {
-    await savePendingConnectNotice(ctx, {
-      label: cfg.label,
-      message,
-      root: root.toString(),
-    });
-  }
-
-  if (addWorkspaceFolder && !alreadyInWorkspace) {
-    try {
+    if (addWorkspaceFolder && !alreadyInWorkspace) {
+      if (notify) {
+        await savePendingConnectNotice(ctx, {
+          label: cfg.label,
+          message,
+          root: root.toString(),
+        });
+      }
       await addRootToWorkspace(cfg, root);
-    } catch (error) {
-      await clearPendingConnectNotice(ctx);
-      routingFs.unmount(cfg.label);
-      throw error;
     }
-  }
-
-  mounted.set(cfg.label, { fs, root });
-  await setConnectionContext();
-  try {
     await warmRoot(fs, root);
   } catch (error) {
-    mounted.delete(cfg.label);
-    routingFs.unmount(cfg.label);
-    await setConnectionContext();
+    if (isNew) {
+      mounted.delete(cfg.label);
+      routingFs.unmount(cfg.label);
+    }
     await clearPendingConnectNotice(ctx);
     throw error;
+  } finally {
+    await setConnectionContext();
+    refreshServersView();
   }
-  refreshServersView();
 
   if (reveal) {
     await revealRoot(root);
@@ -410,20 +475,56 @@ async function connect(
   if (notify) {
     await finishConnectNotification(ctx, message, root);
   }
+  return true;
+}
+
+/** Reconnects a workspace folder at startup, without interrupting the user. */
+async function reconnect(
+  ctx: vscode.ExtensionContext,
+  cfg: ServerCfg,
+): Promise<void> {
+  try {
+    await connect(ctx, cfg, {
+      addWorkspaceFolder: false,
+      notify: false,
+      reveal: false,
+      interactive: false,
+    });
+  } catch (error) {
+    void vscode.window
+      .showWarningMessage(
+        `Could not reconnect to "${cfg.label}": ${errorMessage(error)}`,
+        'Connect',
+      )
+      .then((choice) => {
+        if (choice === 'Connect') {
+          void vscode.commands.executeCommand('bifrostWebdav.connect', cfg);
+        }
+      });
+  }
+}
+
+/**
+ * Commands can be called by other extensions, so an argument only selects one
+ * of the saved servers.
+ */
+function savedServerFromArg(arg: unknown): ServerCfg | undefined {
+  const cfg = serverFromArg(arg);
+  return cfg && findServer(cfg.label);
 }
 
 async function pickServerForCommand(
   arg: unknown,
   prompt: string,
 ): Promise<ServerCfg | undefined> {
-  return serverFromArg(arg) ?? pickServer(prompt);
+  return savedServerFromArg(arg) ?? pickServer(prompt);
 }
 
 async function pickConnectedServerForCommand(
   arg: unknown,
   prompt: string,
 ): Promise<ServerCfg | undefined> {
-  const serverArg = serverFromArg(arg);
+  const serverArg = savedServerFromArg(arg);
   if (serverArg) return serverArg;
 
   const connectedServers = connectedServerLabels()
@@ -453,11 +554,12 @@ async function openServerInNewWindow(
   ctx: vscode.ExtensionContext,
   cfg: ServerCfg,
 ): Promise<void> {
-  await connect(ctx, cfg, {
+  const connected = await connect(ctx, cfg, {
     addWorkspaceFolder: false,
     notify: false,
     reveal: false,
   });
+  if (!connected) return;
 
   await vscode.commands.executeCommand('vscode.openFolder', rootUriFor(cfg), {
     forceNewWindow: true,
@@ -611,7 +713,7 @@ export async function activate(ctx: vscode.ExtensionContext) {
         );
         if (yes === 'Remove') {
           await disconnect(cfg, false);
-          await removeServer(cfg.label, ctx.secrets);
+          await removeServer(cfg, ctx.secrets);
           refreshServersView();
         }
       }),
@@ -640,27 +742,14 @@ export async function activate(ctx: vscode.ExtensionContext) {
     ),
   );
 
-  for (const folder of vscode.workspace.workspaceFolders ?? []) {
-    const label = labelFromUri(folder.uri);
-    if (!label) continue;
-
-    const cfg = findServer(label);
-    if (cfg && !mounted.has(label)) {
-      try {
-        await connect(ctx, cfg, {
-          addWorkspaceFolder: false,
-          notify: false,
-          reveal: false,
-        });
-      } catch (error) {
-        await vscode.window.showWarningMessage(
-          `Could not reconnect to "${cfg.label}": ${errorMessage(error)}`,
-        );
-      }
-    }
-  }
-
-  await showPendingConnectNotice(ctx);
+  // Not awaited: a slow or unreachable server must not hold up activation.
+  const folderLabels = new Set(
+    (vscode.workspace.workspaceFolders ?? []).map((f) => labelFromUri(f.uri)),
+  );
+  const reconnects = listServers()
+    .filter((cfg) => folderLabels.has(cfg.label))
+    .map((cfg) => reconnect(ctx, cfg));
+  void Promise.all(reconnects).then(() => showPendingConnectNotice(ctx));
 }
 
 export function deactivate() {}

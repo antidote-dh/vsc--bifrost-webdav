@@ -3,12 +3,12 @@
   "name": "bifrost-webdav",
   "displayName": "Bifröst WebDAV",
   "description": "Browse and edit WebDAV servers in VS Code.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": "silencesys",
   "license": "MIT",
   "icon": "resources/icon.png",
   "engines": {
-    "vscode": "^1.84.0"
+    "vscode": "^1.96.0"
   },
   "categories": [
     "Other"
@@ -161,8 +161,9 @@
       "properties": {
         "bifrostWebdav.servers": {
           "type": "array",
+          "scope": "application",
           "default": [],
-          "markdownDescription": "List of Bifröst WebDAV endpoints. Passwords are stored separately in the OS keychain via VS Code's SecretStorage and are never written to this setting.",
+          "markdownDescription": "List of Bifröst WebDAV endpoints. This can only be set in user settings, so that a workspace cannot redirect your saved passwords. Passwords are stored separately in the OS keychain via VS Code's SecretStorage and are never written to this setting.",
           "items": {
             "type": "object",
             "required": [
@@ -189,15 +190,26 @@
               "username": {
                 "type": "string",
                 "description": "WebDAV username. Leave empty for anonymous access."
+              },
+              "allowInsecureHttp": {
+                "type": "boolean",
+                "default": false,
+                "description": "Allow sending the password to this server over unencrypted http://. Not needed for localhost."
               }
             }
           }
+        },
+        "bifrostWebdav.requestTimeoutMs": {
+          "type": "number",
+          "default": 60000,
+          "minimum": 1000,
+          "markdownDescription": "How long Bifröst WebDAV waits for a silent server, in milliseconds. Saving, moving, copying and deleting get five times as long."
         },
         "bifrostWebdav.cache.statTtlMs": {
           "type": "number",
           "default": 60000,
           "minimum": 0,
-          "markdownDescription": "How long Bifröst WebDAV keeps file and folder metadata from `stat` calls in memory. Set to `0` to disable this cache."
+          "markdownDescription": "How long Bifröst WebDAV keeps file and folder metadata from `stat` calls in memory. Files you have opened are always checked on the server, so that conflicts are detected when saving. Set to `0` to disable this cache."
         },
         "bifrostWebdav.cache.directoryTtlMs": {
           "type": "number",
@@ -216,10 +228,11 @@
     "package:dry-run": "node esbuild.js && vsce ls --no-dependencies",
     "publish": "node esbuild.js && vsce publish --no-dependencies",
     "lint": "eslint src --ext ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node esbuild.js --test && node --test .cache/test/*.test.js"
   },
   "dependencies": {
-    "webdav": "^5.10.0"
+    "fast-xml-parser": "^5.12.1"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

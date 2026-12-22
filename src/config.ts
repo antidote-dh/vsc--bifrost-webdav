@@ -1,24 +1,45 @@
 import * as vscode from 'vscode';
+import { baseUrlProblem, isUnencryptedRemote } from './serverUrl';
 
 export interface ServerCfg {
   label: string;
   baseUrl: string;
   rootPath: string;
   username: string;
+  /** The user agreed to send the password over plain http:// to this server. */
+  allowInsecureHttp?: boolean;
 }
 
 const SECTION = 'bifrostWebdav';
 const KEY_SERVERS = 'servers';
-const SECRET_PREFIX = 'bifrost-webdav.pass.';
+const SECRET_PREFIX = 'bifrost-webdav.pass.v2.';
+/** Version 1.0.0 stored passwords by label only. */
+const LEGACY_SECRET_PREFIX = 'bifrost-webdav.pass.';
 const SCHEME = 'bifrost-webdav';
 const ENCODED_LABEL_PREFIX = 'x';
 const READABLE_AUTHORITY_RE = /^[A-Za-z0-9._~-]+(?::[0-9]+)?$/;
 
+function savedServers(): ServerCfg[] {
+  const servers = vscode.workspace
+    .getConfiguration(SECTION)
+    .get<ServerCfg[]>(KEY_SERVERS);
+  return Array.isArray(servers) ? servers : [];
+}
+
+/** Saved servers, without entries that were broken by editing settings.json. */
 export function listServers(): ServerCfg[] {
+  return savedServers().filter(isServerCfg);
+}
+
+export function isServerCfg(value: unknown): value is ServerCfg {
+  if (!value || typeof value !== 'object') return false;
+
+  const cfg = value as ServerCfg;
   return (
-    vscode.workspace
-      .getConfiguration(SECTION)
-      .get<ServerCfg[]>(KEY_SERVERS) ?? []
+    typeof cfg.label === 'string' &&
+    typeof cfg.baseUrl === 'string' &&
+    typeof cfg.rootPath === 'string' &&
+    typeof cfg.username === 'string'
   );
 }
 
@@ -33,78 +54,109 @@ export function findServer(label: string): ServerCfg | undefined {
 }
 
 export async function addServer(cfg: ServerCfg): Promise<void> {
-  const servers = listServers();
-  if (servers.some((s) => s.label === cfg.label)) {
+  if (isLabelTaken(cfg.label)) {
     throw new Error(`A server with label "${cfg.label}" already exists.`);
   }
-  await saveServers([...servers, cfg]);
+  await saveServers([...savedServers(), cfg]);
+}
+
+/** Labels end up in URIs, where VS Code does not preserve upper case. */
+function isLabelTaken(label: string): boolean {
+  return listServers().some((s) => s.label.toLowerCase() === label.toLowerCase());
 }
 
 export async function updateServer(
   label: string,
   patch: Partial<ServerCfg>,
 ): Promise<void> {
-  const servers = listServers();
-  const idx = servers.findIndex((s) => s.label === label);
-  if (idx === -1) throw new Error(`No server with label "${label}".`);
-  servers[idx] = { ...servers[idx], ...patch };
-  await saveServers(servers);
+  await saveServers(
+    savedServers().map((s) => (s?.label === label ? { ...s, ...patch } : s)),
+  );
 }
 
 export async function removeServer(
-  label: string,
+  cfg: ServerCfg,
   secrets: vscode.SecretStorage,
 ): Promise<void> {
-  const servers = listServers().filter((s) => s.label !== label);
-  await saveServers(servers);
-  await secrets.delete(SECRET_PREFIX + label);
+  await saveServers(savedServers().filter((s) => s?.label !== cfg.label));
+  await secrets.delete(secretKey(cfg));
+  await secrets.delete(LEGACY_SECRET_PREFIX + cfg.label);
+}
+
+/**
+ * The key includes the origin and username, so that a password is never sent to
+ * another server because a label was reused or the base URL was changed.
+ */
+function secretKey(cfg: ServerCfg): string {
+  const { origin } = new URL(cfg.baseUrl);
+  return SECRET_PREFIX + JSON.stringify([origin, cfg.username, cfg.label]);
 }
 
 export async function getPassword(
   secrets: vscode.SecretStorage,
-  label: string,
+  cfg: ServerCfg,
 ): Promise<string | undefined> {
-  return secrets.get(SECRET_PREFIX + label);
+  const password = await secrets.get(secretKey(cfg));
+  if (password !== undefined) return password;
+
+  const legacyKey = LEGACY_SECRET_PREFIX + cfg.label;
+  const legacy = await secrets.get(legacyKey);
+  if (legacy === undefined) return undefined;
+
+  await setPassword(secrets, cfg, legacy);
+  await secrets.delete(legacyKey);
+  return legacy;
 }
 
 export async function setPassword(
   secrets: vscode.SecretStorage,
-  label: string,
+  cfg: ServerCfg,
   password: string,
 ): Promise<void> {
-  await secrets.store(SECRET_PREFIX + label, password);
-}
-
-export async function deletePassword(
-  secrets: vscode.SecretStorage,
-  label: string,
-): Promise<void> {
-  await secrets.delete(SECRET_PREFIX + label);
-}
-
-export async function ensurePassword(
-  secrets: vscode.SecretStorage,
-  cfg: ServerCfg,
-): Promise<string | undefined> {
-  if (!cfg.username.trim()) return '';
-
-  const existing = await getPassword(secrets, cfg.label);
-  if (existing !== undefined) return existing;
-
-  const entered = await vscode.window.showInputBox({
-    prompt: `Password for ${cfg.username}@${cfg.label}. Leave empty for passwordless access.`,
-    password: true,
-    ignoreFocusOut: true,
-  });
-  if (entered === undefined) return undefined;
-
-  await setPassword(secrets, cfg.label, entered);
-  return entered;
+  await secrets.store(secretKey(cfg), password);
 }
 
 // ---------------------------------------------------------------------------
 // Interactive helpers (used by commands)
 // ---------------------------------------------------------------------------
+
+export async function promptForPassword(
+  cfg: ServerCfg,
+  previousRejected: boolean,
+): Promise<string | undefined> {
+  const prefix = previousRejected
+    ? 'The server rejected the username or password. '
+    : '';
+  return vscode.window.showInputBox({
+    prompt: `${prefix}Password for ${cfg.username}@${cfg.label}. Leave empty for passwordless access.`,
+    password: true,
+    ignoreFocusOut: true,
+  });
+}
+
+/** Asks before a password is sent over plain http://, and remembers a yes. */
+export async function confirmInsecureHttp(cfg: ServerCfg): Promise<boolean> {
+  const choice = await vscode.window.showWarningMessage(
+    `Send the password for "${cfg.label}" without encryption?`,
+    {
+      modal: true,
+      detail: `${cfg.baseUrl} uses http://. Anyone on the network path can read the password and your files. Use https:// if the server supports it.`,
+    },
+    'Connect Anyway',
+  );
+  if (choice !== 'Connect Anyway') return false;
+
+  await updateServer(cfg.label, { allowInsecureHttp: true });
+  return true;
+}
+
+export function needsInsecureHttpConsent(cfg: ServerCfg): boolean {
+  return (
+    cfg.username !== '' &&
+    cfg.allowInsecureHttp !== true &&
+    isUnencryptedRemote(cfg.baseUrl)
+  );
+}
 
 export async function promptForNewServer(): Promise<ServerCfg | undefined> {
   const baseUrl = await vscode.window.showInputBox({
@@ -112,21 +164,15 @@ export async function promptForNewServer(): Promise<ServerCfg | undefined> {
     placeHolder: 'https://webdav.example.org/remote.php/dav/files/alice',
     ignoreFocusOut: true,
     validateInput: (v) => {
-      try {
-        const u = new URL(v);
-        if (u.protocol !== 'https:' && u.protocol !== 'http:') {
-          return 'URL must start with http:// or https://';
-        }
-        if (u.protocol === 'http:') {
-          return {
-            message: 'HTTP sends passwords in clear text. Prefer HTTPS.',
-            severity: vscode.InputBoxValidationSeverity.Warning,
-          };
-        }
-        return null;
-      } catch {
-        return 'Not a valid URL';
+      const problem = baseUrlProblem(v);
+      if (problem) return problem;
+      if (isUnencryptedRemote(v)) {
+        return {
+          message: 'HTTP sends passwords in clear text. Prefer HTTPS.',
+          severity: vscode.InputBoxValidationSeverity.Warning,
+        };
       }
+      return null;
     },
   });
   if (!baseUrl) return undefined;
@@ -170,7 +216,6 @@ export async function promptForNewServer(): Promise<ServerCfg | undefined> {
     }
   })();
 
-  const taken = new Set(listServers().map((s) => s.label));
   const label = await vscode.window.showInputBox({
     prompt: 'Label (shown in the Explorer)',
     value: defaultLabel,
@@ -178,7 +223,7 @@ export async function promptForNewServer(): Promise<ServerCfg | undefined> {
     validateInput: (v) => {
       const trimmed = v.trim();
       if (!trimmed) return 'Label cannot be empty';
-      if (taken.has(trimmed)) return 'A server with this label already exists';
+      if (isLabelTaken(trimmed)) return 'A server with this label already exists';
       if (
         v.includes(String.fromCharCode(10)) ||
         v.includes(String.fromCharCode(13))
@@ -228,7 +273,15 @@ export function schemeFor(): string {
 }
 
 export function authorityFor(label: string): string {
-  if (isReadableAuthority(label) && !isEncodedAuthority(label)) return label;
+  if (isReadableAuthority(label) && !isEncodedAuthority(label)) {
+    // VS Code lower-cases authorities when it saves a URI. That is reversible
+    // through the saved servers unless two labels differ only in case.
+    const lower = label.toLowerCase();
+    const ambiguous = listServers().some(
+      (s) => s.label !== label && s.label.toLowerCase() === lower,
+    );
+    if (!ambiguous && !isEncodedAuthority(lower)) return lower;
+  }
 
   const bytes = new TextEncoder().encode(label);
   const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0'));
@@ -268,7 +321,15 @@ export function labelFromAuthority(authority: string): string | undefined {
 }
 
 export function labelFromUri(uri: vscode.Uri): string | undefined {
-  return uri.scheme === SCHEME ? labelFromAuthority(uri.authority) : undefined;
+  if (uri.scheme !== SCHEME) return undefined;
+
+  const label = labelFromAuthority(uri.authority);
+  if (label === undefined || findServer(label)) return label;
+
+  const matches = listServers().filter(
+    (s) => s.label.toLowerCase() === label.toLowerCase(),
+  );
+  return matches.length === 1 ? matches[0].label : label;
 }
 
 export function normalizeRootPath(rootPath: string | undefined): string {

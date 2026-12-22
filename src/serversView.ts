@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { listServers, ServerCfg } from './config';
+import { isServerCfg, listServers, ServerCfg } from './config';
 
 export interface ServerCommandArg {
   cfg: ServerCfg;
@@ -14,18 +14,6 @@ export function serverFromArg(arg: unknown): ServerCfg | undefined {
   }
 
   return undefined;
-}
-
-function isServerCfg(value: unknown): value is ServerCfg {
-  if (!value || typeof value !== 'object') return false;
-
-  const cfg = value as ServerCfg;
-  return (
-    typeof cfg.label === 'string' &&
-    typeof cfg.baseUrl === 'string' &&
-    typeof cfg.rootPath === 'string' &&
-    typeof cfg.username === 'string'
-  );
 }
 
 class ServerTreeItem extends vscode.TreeItem implements ServerCommandArg {

@@ -25,7 +25,22 @@ const buildConfigs = [
   },
 ];
 
+const testConfig = {
+  ...shared,
+  entryPoints: ['test/davClient.test.ts', 'test/webDavFs.test.ts', 'test/config.test.ts'],
+  platform: 'node',
+  external: [],
+  alias: { vscode: './test/vscodeStub.ts' },
+  sourcemap: 'inline',
+  outdir: '.cache/test',
+};
+
 async function run() {
+  if (process.argv.includes('--test')) {
+    await esbuild.build(testConfig);
+    return;
+  }
+
   if (!watchMode) {
     await Promise.all(buildConfigs.map((buildConfig) => esbuild.build(buildConfig)));
     return;

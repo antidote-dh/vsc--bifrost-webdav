@@ -11,6 +11,25 @@ export class RoutingFs implements vscode.FileSystemProvider, vscode.Disposable {
   private readonly _emitter = new vscode.EventEmitter<vscode.FileChangeEvent[]>();
   readonly onDidChangeFile = this._emitter.event;
   private readonly mounted = new Map<string, MountedFs>();
+  private readonly mounting = new Map<string, Promise<unknown>>();
+
+  /**
+   * Announces a connection attempt. Requests for that server wait for it, for
+   * example when VS Code restores editors before the server is connected.
+   */
+  trackMount(label: string, attempt: Promise<unknown>): void {
+    const settled = attempt
+      .catch(() => {})
+      .then(() => {
+        if (this.mounting.get(label) === settled) this.mounting.delete(label);
+      });
+    this.mounting.set(label, settled);
+  }
+
+  /** Resolves when no connection attempt for the server is running. */
+  async waitForMount(label: string): Promise<void> {
+    await this.mounting.get(label);
+  }
 
   has(label: string): boolean {
     return this.mounted.has(label);
@@ -33,6 +52,7 @@ export class RoutingFs implements vscode.FileSystemProvider, vscode.Disposable {
     if (!mounted) return;
 
     mounted.subscription.dispose();
+    mounted.fs.dispose();
     this.mounted.delete(label);
   }
 
@@ -41,45 +61,45 @@ export class RoutingFs implements vscode.FileSystemProvider, vscode.Disposable {
     this._emitter.dispose();
   }
 
-  watch(uri: vscode.Uri): vscode.Disposable {
-    return this.fsFor(uri).watch();
+  watch(): vscode.Disposable {
+    return new vscode.Disposable(() => {});
   }
 
-  stat(uri: vscode.Uri): Promise<vscode.FileStat> {
-    return this.fsFor(uri).stat(uri);
+  async stat(uri: vscode.Uri): Promise<vscode.FileStat> {
+    return (await this.fsFor(uri)).stat(uri);
   }
 
-  readDirectory(uri: vscode.Uri): Promise<[string, vscode.FileType][]> {
-    return this.fsFor(uri).readDirectory(uri);
+  async readDirectory(uri: vscode.Uri): Promise<[string, vscode.FileType][]> {
+    return (await this.fsFor(uri)).readDirectory(uri);
   }
 
-  readFile(uri: vscode.Uri): Promise<Uint8Array> {
-    return this.fsFor(uri).readFile(uri);
+  async readFile(uri: vscode.Uri): Promise<Uint8Array> {
+    return (await this.fsFor(uri)).readFile(uri);
   }
 
-  writeFile(
+  async writeFile(
     uri: vscode.Uri,
     content: Uint8Array,
     options: { create: boolean; overwrite: boolean },
   ): Promise<void> {
-    return this.fsFor(uri).writeFile(uri, content, options);
+    return (await this.fsFor(uri)).writeFile(uri, content, options);
   }
 
-  createDirectory(uri: vscode.Uri): Promise<void> {
-    return this.fsFor(uri).createDirectory(uri);
+  async createDirectory(uri: vscode.Uri): Promise<void> {
+    return (await this.fsFor(uri)).createDirectory(uri);
   }
 
-  delete(uri: vscode.Uri, options: { recursive: boolean }): Promise<void> {
-    return this.fsFor(uri).delete(uri, options);
+  async delete(uri: vscode.Uri, options: { recursive: boolean }): Promise<void> {
+    return (await this.fsFor(uri)).delete(uri, options);
   }
 
-  rename(
+  async rename(
     oldUri: vscode.Uri,
     newUri: vscode.Uri,
     options: { overwrite: boolean },
   ): Promise<void> {
-    const oldFs = this.fsFor(oldUri);
-    const newFs = this.fsFor(newUri);
+    const oldFs = await this.fsFor(oldUri);
+    const newFs = await this.fsFor(newUri);
     if (oldFs !== newFs) {
       throw vscode.FileSystemError.Unavailable('Moving files between Bifröst WebDAV servers is not supported.');
     }
@@ -87,13 +107,13 @@ export class RoutingFs implements vscode.FileSystemProvider, vscode.Disposable {
     return oldFs.rename(oldUri, newUri, options);
   }
 
-  copy(
+  async copy(
     source: vscode.Uri,
     destination: vscode.Uri,
     options: { overwrite: boolean },
   ): Promise<void> {
-    const sourceFs = this.fsFor(source);
-    const destinationFs = this.fsFor(destination);
+    const sourceFs = await this.fsFor(source);
+    const destinationFs = await this.fsFor(destination);
     if (sourceFs !== destinationFs) {
       throw vscode.FileSystemError.Unavailable('Copying files between Bifröst WebDAV servers is not supported.');
     }
@@ -101,9 +121,11 @@ export class RoutingFs implements vscode.FileSystemProvider, vscode.Disposable {
     return sourceFs.copy(source, destination, options);
   }
 
-  private fsFor(uri: vscode.Uri): WebDavFs {
+  private async fsFor(uri: vscode.Uri): Promise<WebDavFs> {
     const label = labelFromUri(uri);
     if (!label) throw vscode.FileSystemError.FileNotFound(uri);
+
+    if (!this.mounted.has(label)) await this.waitForMount(label);
 
     const mounted = this.mounted.get(label);
     if (!mounted) throw vscode.FileSystemError.Unavailable(uri);
